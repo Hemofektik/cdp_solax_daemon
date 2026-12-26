@@ -32,7 +32,7 @@ SerialAdapter::SerialAdapter(const Config& config)
             serialPort.Write("\n\r");
             std::this_thread::sleep_for(500ms);
             
-            std::string readData;
+            std::string totalReadData;
             auto const timeout{2000ms};
             auto const stepDuration{100ms};
             auto waitedFor{0ms};
@@ -41,10 +41,12 @@ SerialAdapter::SerialAdapter(const Config& config)
             {
                 if(serialPort.Available()) 
                 {
+                    std::string readData;
                     serialPort.Read(readData);
+                    totalReadData.append(readData);
                     
-                    // Check if response contains '(' which indicates proper protocol response
-                    if(readData.find("(NAKss") != std::string::npos) 
+                    // Check if response contains '(NAKss' which indicates proper protocol response
+                    if(totalReadData.find("(NAKss") != std::string::npos) 
                     {
                         found = true;
                         activeDevicePath = path;
@@ -96,59 +98,72 @@ std::string SerialAdapter::readRawTelemetry(uint8_t machineIndex)
     char const messageEndToken{'\r'};
     auto const timeout{5000ms};
     auto const stepDuration{100ms};
-    auto waitedFor{0ms};
+    int const maxRetries{3};
 
-    try
+    std::string lastIncompleteData;
+
+    for(int retry = 0; retry < maxRetries; ++retry)
     {
-        // Flush any pending data from the serial port
-        while(serialPort.Available())
+        if(retry > 0)
         {
-            std::string discardData;
-            serialPort.Read(discardData);
+            std::this_thread::sleep_for(200ms);
         }
-        
-        serialPort.Write("QPGS");
-        serialPort.Write(std::to_string(machineIndex));
-        serialPort.Write(randomCrc.data());
-        serialPort.Write("\r");
 
-        std::string totalReadData;
-        auto startTime = std::chrono::steady_clock::now();
-        
-        while(std::chrono::steady_clock::now() - startTime < timeout)
+        try
         {
-            if(serialPort.Available())
+            // Flush any pending data from the serial port
+            while(serialPort.Available())
             {
-                std::string readData;
-                serialPort.Read(readData);
-                totalReadData.append(readData);
-                
-                // Check if we have a complete message
-                auto const start{totalReadData.find(messageStartToken)};
-                auto const end{totalReadData.find(messageEndToken, start)};
-                
-                if(start != std::string::npos && end != std::string::npos && end > start)
-                {
-                    // Extract message between '(' and '\r'
-                    return totalReadData.substr(start + 1, end - start - 1);
-                }
+                std::string discardData;
+                serialPort.Read(discardData);
             }
             
-            std::this_thread::sleep_for(stepDuration);
+            serialPort.Write("QPGS");
+            serialPort.Write(std::to_string(machineIndex));
+            serialPort.Write(randomCrc.data());
+            serialPort.Write("\r");
+
+            std::string totalReadData;
+            auto startTime = std::chrono::steady_clock::now();
+            
+            while(std::chrono::steady_clock::now() - startTime < timeout)
+            {
+                if(serialPort.Available())
+                {
+                    std::string readData;
+                    serialPort.Read(readData);
+                    totalReadData.append(readData);
+                    
+                    // Check if we have a complete message
+                    auto const start{totalReadData.find(messageStartToken)};
+                    if(start != std::string::npos)
+                    {
+                        auto const end{totalReadData.find(messageEndToken, start + 1)};
+                        if(end != std::string::npos && end > start)
+                        {
+                            // Extract message between '(' and '\r'
+                            return totalReadData.substr(start + 1, end - start - 1);
+                        }
+                    }
+                }
+                
+                std::this_thread::sleep_for(stepDuration);
+            }
+            
+            lastIncompleteData = std::move(totalReadData);
         }
-        
-        // Timeout - check if we got any data at all
-        if(!totalReadData.empty())
+        catch(const mn::CppLinuxSerial::Exception& e)
         {
-            throw std::runtime_error("Incomplete response from device: " + totalReadData);
+            throw std::runtime_error(std::string("Serial Device Error: ") + e.what());
         }
-    }
-    catch(const mn::CppLinuxSerial::Exception& e)
-    {
-        throw std::runtime_error(std::string("Serial Device Error: ") + e.what());
     }
 
-    throw std::runtime_error("Timeout occured! Did not receive data from the serial device.");
+    if(!lastIncompleteData.empty())
+    {
+        throw std::runtime_error("Incomplete response from device after " + std::to_string(maxRetries) + " attempts: " + lastIncompleteData);
+    }
+
+    throw std::runtime_error("Timeout occured! Did not receive data from the serial device after " + std::to_string(maxRetries) + " attempts.");
 }
 
 }
